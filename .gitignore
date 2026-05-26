@@ -1,0 +1,16 @@
+# .NET build directories
+bin/
+obj/
+
+# User-specific files
+*.user
+*.userosscache
+*.sln.docstates
+
+# Local configurations (contains local device MAC addresses, ports, etc.)
+appsettings.local.json
+appsettings.Development.json
+
+# VS Code directory (optional, but let's keep tasks.json and launch.json by not ignoring them, or ignore only workspace settings)
+.vscode/tasks.json.user
+.vscode/launch.json.user
