@@ -1,9 +1,11 @@
 using System;
 using System.Threading.Tasks;
+using System.Threading.Channels;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
+using Windows.Devices.Bluetooth.Advertisement;
 using Windows.Storage.Streams;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -20,8 +22,18 @@ string listenUrl = builder.Configuration["SwitchBot:ListenUrl"] ?? "http://0.0.0
 BluetoothLEDevice? globalBleDevice = null;
 GattCharacteristic? globalWriteChar = null;
 GattCharacteristic? globalNotifyChar = null;
+BluetoothLEAdvertisementWatcher? globalWatcher = null;
 object connectionLock = new object();
 Task<bool>? ongoingConnectionTask = null;
+bool isExiting = false;
+DateTime lastCommandTime = DateTime.MinValue;
+
+// Channel for queueing BLE commands (enabling async call-and-forget API)
+var commandChannel = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions
+{
+    SingleReader = true,
+    SingleWriter = false
+});
 
 // Console prompt and thread synchronization references
 object consoleLock = new object();
@@ -32,29 +44,72 @@ byte[] CMD_TURN_ON = new byte[] { 0x57, 0x01, 0x01 };
 byte[] CMD_TURN_OFF = new byte[] { 0x57, 0x01, 0x02 };
 
 // HTTP Endpoint 1: Turn On the Switch (From iOS Shortcut)
-app.MapPost("/api/switch/on", async () =>
+app.MapPost("/api/switch/on", () =>
 {
-    PrintLog("[API Request] Received Turn ON command.");
-    bool success = await ExecuteCommandWithRetry(CMD_TURN_ON);
-    
-    return success 
-        ? Results.Ok(new { message = "Switch turned ON successfully." }) 
-        : Results.Json(new { error = "Failed to communicate with SwitchBot." }, statusCode: 500);
+    PrintLog("[API Request] Received Turn ON command. Queueing...");
+    commandChannel.Writer.TryWrite(CMD_TURN_ON);
+    return Results.Ok(new { message = "Turn ON command queued." });
 });
 
 // HTTP Endpoint 2: Turn Off the Switch (From iOS Shortcut)
-app.MapPost("/api/switch/off", async () =>
+app.MapPost("/api/switch/off", () =>
 {
-    PrintLog("[API Request] Received Turn OFF command.");
-    bool success = await ExecuteCommandWithRetry(CMD_TURN_OFF);
-    
-    return success 
-        ? Results.Ok(new { message = "Switch turned OFF successfully." }) 
-        : Results.Json(new { error = "Failed to communicate with SwitchBot." }, statusCode: 500);
+    PrintLog("[API Request] Received Turn OFF command. Queueing...");
+    commandChannel.Writer.TryWrite(CMD_TURN_OFF);
+    return Results.Ok(new { message = "Turn OFF command queued." });
 });
 
-// Start the background connection task immediately on server boot
-_ = Task.Run(async () => await EnsureConnectedAsync());
+// Start the background connection task immediately on server boot (populates GATT cache once, then disconnects to save battery)
+_ = Task.Run(async () =>
+{
+    lastCommandTime = DateTime.UtcNow;
+    await EnsureConnectedAsync();
+    
+    // Disconnect after 5 seconds of idle on boot
+    await Task.Delay(5000);
+    lock (connectionLock)
+    {
+        if (commandChannel.Reader.Count == 0 && globalBleDevice != null && ongoingConnectionTask == null)
+        {
+            PrintLog("[Boot Idle] Disconnecting after initial boot connection to save battery...");
+            WipeConnection();
+        }
+    }
+});
+
+// Start the queue consumer loop (with an idle-disconnect feature to preserve battery)
+_ = Task.Run(async () =>
+{
+    var reader = commandChannel.Reader;
+    while (await reader.WaitToReadAsync())
+    {
+        while (reader.TryRead(out var command))
+        {
+            string commandName = command == CMD_TURN_ON ? "ON" : "OFF";
+            PrintLog($"[Queue] Processing command: {commandName}...");
+            bool success = await ExecuteCommandWithRetry(command);
+            lastCommandTime = DateTime.UtcNow;
+            PrintLog($"[Queue] Command execution finished. Success: {success}");
+        }
+
+        // When the queue becomes empty, schedule an idle timeout to disconnect and preserve battery
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(5000); // Wait 5 seconds of idle time
+            lock (connectionLock)
+            {
+                if (commandChannel.Reader.Count == 0 && 
+                    globalBleDevice != null && 
+                    ongoingConnectionTask == null &&
+                    (DateTime.UtcNow - lastCommandTime).TotalSeconds >= 4.9)
+                {
+                    PrintLog("[Idle Timeout] No commands received for 5 seconds. Disconnecting to preserve SwitchBot battery...");
+                    WipeConnection();
+                }
+            }
+        });
+    }
+});
 
 // Start the Web API Server in a separate background thread listening to the network
 _ = Task.Run(async () =>
@@ -95,18 +150,20 @@ while (true)
     if (input == "exit")
     {
         Console.WriteLine("Stopping server and closing connections...");
+        isExiting = true;
         WipeConnection();
+        StopBackgroundWatcher();
         break;
     }
     else if (input == "on")
     {
-        Console.WriteLine("[Console Action] Triggering Turn ON...");
-        _ = Task.Run(async () => await ExecuteCommandWithRetry(CMD_TURN_ON));
+        Console.WriteLine("[Console Action] Queueing Turn ON...");
+        commandChannel.Writer.TryWrite(CMD_TURN_ON);
     }
     else if (input == "off")
     {
-        Console.WriteLine("[Console Action] Triggering Turn OFF...");
-        _ = Task.Run(async () => await ExecuteCommandWithRetry(CMD_TURN_OFF));
+        Console.WriteLine("[Console Action] Queueing Turn OFF...");
+        commandChannel.Writer.TryWrite(CMD_TURN_OFF);
     }
     else if (input == "scan")
     {
@@ -280,7 +337,7 @@ async Task<bool> ConnectInternalAsync()
         };
 
         watcher.Start();
-        var delayTask = Task.Delay(10000); // 10 seconds is standard and safe to catch BLE advertisement intervals
+        var delayTask = Task.Delay(25000); // 25 seconds (extended for long-distance stability)
         var completedTask = await Task.WhenAny(tcs.Task, delayTask);
         watcher.Stop();
 
@@ -288,7 +345,7 @@ async Task<bool> ConnectInternalAsync()
 
         if (!advertisementFound)
         {
-            PrintLog("[Connection Warning] SwitchBot advertisement not detected within 10s. Trying direct cache lookup...");
+            PrintLog("[Connection Warning] SwitchBot advertisement not detected within 25s. Trying direct cache lookup...");
         }
         else
         {
@@ -296,7 +353,7 @@ async Task<bool> ConnectInternalAsync()
         }
 
         var connectTask = BluetoothLEDevice.FromBluetoothAddressAsync(targetMacAddress).AsTask();
-        var timeoutTask = Task.Delay(5000); // 5 seconds connection timeout
+        var timeoutTask = Task.Delay(15000); // 15 seconds connection timeout (extended for long-distance stability)
         var completedConnectTask = await Task.WhenAny(connectTask, timeoutTask);
 
         if (completedConnectTask == timeoutTask)
@@ -356,6 +413,9 @@ async Task<bool> ConnectInternalAsync()
         globalBleDevice = deviceRef;
         globalBleDevice.ConnectionStatusChanged += OnConnectionStatusChanged;
 
+        // Stop background watcher since we are now connected
+        StopBackgroundWatcher();
+
         PrintLog("Persistent session built. Ready to receive triggers.");
         return true;
     }
@@ -371,7 +431,7 @@ void OnConnectionStatusChanged(BluetoothLEDevice device, object args)
 {
     if (device.ConnectionStatus == BluetoothConnectionStatus.Disconnected)
     {
-        PrintLog("[Radar Alert] SwitchBot physically disconnected. Will auto-reconnect on next demand.");
+        PrintLog("[Radar Alert] SwitchBot physically disconnected. Initiating background auto-reconnection and cache-warming...");
         WipeConnection();
     }
 }
@@ -390,6 +450,8 @@ void WipeConnection()
         try { globalBleDevice.Dispose(); } catch { }
         globalBleDevice = null;
     }
+    
+    StartBackgroundWatcher();
     
     GC.Collect();
 }
@@ -462,5 +524,55 @@ void PrintLog(string message)
         {
             Console.WriteLine(message);
         }
+    }
+}
+
+void StartBackgroundWatcher()
+{
+    if (isExiting) return;
+    lock (connectionLock)
+    {
+        if (globalWatcher != null) return;
+        
+        globalWatcher = new Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher();
+        globalWatcher.ScanningMode = Windows.Devices.Bluetooth.Advertisement.BluetoothLEScanningMode.Active;
+        globalWatcher.Received += OnWatcherReceived;
+        try
+        {
+            globalWatcher.Start();
+            PrintLog("[Cache Warm] Background BLE Advertisement Watcher started.");
+        }
+        catch (Exception ex)
+        {
+            PrintLog($"[Cache Warm Error] Could not start background watcher: {ex.Message}");
+            globalWatcher = null;
+        }
+    }
+}
+
+void StopBackgroundWatcher()
+{
+    lock (connectionLock)
+    {
+        if (globalWatcher != null)
+        {
+            try 
+            {
+                globalWatcher.Stop();
+                globalWatcher.Received -= OnWatcherReceived;
+            } 
+            catch { }
+            globalWatcher = null;
+            PrintLog("[Cache Warm] Background BLE Advertisement Watcher stopped.");
+        }
+    }
+}
+
+void OnWatcherReceived(Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher sender, Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementReceivedEventArgs args)
+{
+    if (args.BluetoothAddress == targetMacAddress)
+    {
+        // Device advertisement detected! Windows BLE stack automatically caches this advertisement.
+        // We do NOT establish a connection here to preserve the SwitchBot's battery.
     }
 }
